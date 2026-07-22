@@ -8,12 +8,12 @@ Published at [github.com/DasDigitaleMomentum/searxNcrawl](https://github.com/Das
 
 Pick your setup:
 
-### Docker Compose (everything included)
+### Docker Compose
 
-SearXNG, Playwright, and the MCP server — one command.
+MCP server with Playwright/Chromium, ready in one command. SearXNG required separately for search.
 
 ```bash
-cp .env.example .env          # edit SEARXNG_URL if needed
+cp .env.example .env          # set SEARXNG_URL to your SearXNG instance
 docker compose up --build
 ```
 
@@ -45,7 +45,7 @@ uv run playwright install chromium
 | MCP Server (STDIO)      | —              | ✅        |
 | MCP Server (HTTP)       | ✅             | ✅        |
 | Web Crawl               | ✅             | ✅        |
-| Web Search              | ✅ (included)  | ✅¹       |
+| Web Search              | ✅¹            | ✅¹       |
 | CLI Tools               | via `exec`²    | ✅        |
 | Python API              | —              | ✅        |
 | CORS (HTTP)             | ✅             | ✅        |
@@ -83,17 +83,19 @@ uv run playwright install chromium
 
 ### Docker Compose
 
-The Compose stack includes searxNcrawl + SearXNG + Playwright/Chromium.
+The Compose stack includes searxNcrawl + Playwright/Chromium. SearXNG must be provided separately.
 
 ```bash
 cp .env.example .env
-# Edit .env: set SEARXNG_URL if using external SearXNG, or keep default
+# Edit .env: set SEARXNG_URL to your SearXNG instance
 docker compose up --build
 ```
 
-| Variable    | Default                   | Description             |
-| ----------- | ------------------------- | ----------------------- |
-| `MCP_PORT`  | `9555`                    | MCP server HTTP port    |
+| Variable    | Default                   | Description                                                   |
+| ----------- | ------------------------- | ------------------------------------------------------------- |
+| `MCP_PORT`                  | `9555`                    | MCP server HTTP port                                          |
+| `LOG_LEVEL`                 | `INFO`                    | MCP server log level (DEBUG, INFO, WARNING, ERROR, CRITICAL) |
+| `FASTMCP_HTTP_ALLOWED_HOSTS` | (FastMCP secure defaults) | JSON list of trusted HTTP Host headers, for example `["mcp.example.com"]` |
 
 The MCP server is available at `http://localhost:9555/mcp`.
 
@@ -117,15 +119,23 @@ uv run playwright install chromium
 
 ### SearXNG (search feature)
 
-The `search` tool and CLI command require a SearXNG instance with **JSON output enabled** (`search.formats` in `settings.yml`). Docker Compose includes one automatically. For pip/uv, you need your own — self-hosting is recommended over public instances (rate limits).
+The `search` tool and CLI command require a SearXNG instance with **JSON output enabled** (`search.formats` in `settings.yml`). For all setups you need your own instance — self-hosting is recommended over public instances (rate limits).
 
 **Environment variables:**
 
-| Variable          | Default                 | Description              |
-| ----------------- | ----------------------- | ------------------------ |
-| `SEARXNG_URL`     | `http://localhost:8888` | SearXNG instance URL     |
-| `SEARXNG_USERNAME` | (none)                  | Optional basic auth user |
-| `SEARXNG_PASSWORD` | (none)                  | Optional basic auth pass |
+| Variable               | Example / Recommended                 | Description                                                                                                                         |
+| ---------------------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `SEARXNG_URL`          | `http://localhost:8888`               | SearXNG instance URL                                                                                                                |
+| `SEARXNG_USERNAME`     | (none)                                | Optional basic auth user                                                                                                            |
+| `SEARXNG_PASSWORD`     | (none)                                | Optional basic auth pass                                                                                                            |
+| `SEARCH_RESULT_FIELDS` | `title,url,content,publishedDate`     | Comma-separated result fields. Unset = all SearXNG fields. Available: title, url, content, publishedDate, engine, score, category, img_src, thumbnail |
+
+Example `.env`:
+```bash
+SEARXNG_URL=http://localhost:8888
+SEARCH_RESULT_FIELDS=title,url,content,publishedDate
+LOG_LEVEL=INFO
+```
 
 **Config file search order** (CLI tools only):
 
@@ -147,8 +157,11 @@ python -m crawler.mcp_server
 # HTTP transport
 python -m crawler.mcp_server --transport http --port 8000
 
+# HTTP exposed through a specific public hostname
+python -m crawler.mcp_server --transport http --host 0.0.0.0 --allowed-hosts "mcp.example.com"
+
 # HTTP with CORS
-python -m crawler.mcp_server --transport http --cors-origins "http://localhost:3000"
+python -m crawler.mcp_server --transport http --allowed-hosts "mcp.example.com" --cors-origins "https://app.example.com"
 
 # Docker (HTTP only)
 docker compose up --build
@@ -199,14 +212,33 @@ docker compose up --build
 
 #### CORS
 
-HTTP transport can emit CORS headers for browser-based MCP clients:
+FastMCP validates the HTTP `Host` header independently of the address on which
+the server listens. For remote access, allow the exact externally visible Host
+header with a comma-separated CLI value:
+
+```bash
+crawl-mcp --transport http --host 0.0.0.0 --allowed-hosts "mcp.example.com,mcp.internal.example"
+```
+
+Alternatively, use FastMCP's environment setting. It uses JSON-list syntax:
+
+```bash
+FASTMCP_HTTP_ALLOWED_HOSTS='["mcp.example.com"]' crawl-mcp --transport http --host 0.0.0.0
+```
+
+Browser Origin validation and CORS response headers are separate from Host
+validation. `--cors-origins` configures both FastMCP's Origin guard and the CORS
+middleware using the same normalized, comma-separated values:
 
 ```bash
 crawl-mcp --transport http --cors-origins "http://localhost:3000,https://myapp.com"
 crawl-mcp --transport http --cors-origins "*"   # all origins — local dev only
 ```
 
-Without `--cors-origins`, no CORS headers are sent (browsers will block cross-origin requests).
+Omitting either allowlist preserves FastMCP's secure defaults (and permits the
+upstream environment setting to apply). A value of `*` for Hosts or Origins is
+an explicit opt-in to broad access and should only be used when that security
+trade-off is intentional. Without `--cors-origins`, no CORS headers are sent.
 
 ### CLI Tools
 
@@ -282,7 +314,7 @@ doc = await crawl_page_async("https://example.com", config=config)
 
 - `crawl4ai>=0.7.4` — crawler engine
 - `playwright>=1.40.0` — browser automation
-- `fastmcp>=2.0.0` — MCP server framework
+- `fastmcp>=3.4.3` — MCP server framework
 - `httpx>=0.27.0` — HTTP client for SearXNG
 - `tldextract>=5.1.2` — domain parsing for site crawls
 
