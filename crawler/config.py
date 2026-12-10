@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import inspect
+import json
 import logging
+import weakref
 from dataclasses import dataclass, field
+from importlib.metadata import version
 from typing import List, Optional
 
+import crawl4ai.async_crawler_strategy as _crawl4ai_strategy
 from crawl4ai import CrawlerRunConfig
 from crawl4ai.async_configs import CacheMode
 from crawl4ai.content_filter_strategy import PruningContentFilter
@@ -29,6 +34,51 @@ MAIN_SELECTORS: List[str] = [
     "[data-docs-content]",
     "[data-content]",
 ]
+
+# Minimum visible text length for a main-content area to count as rendered.
+MIN_CONTENT_CHARS = 50
+
+# How long to keep waiting for a main-content area before falling back to the
+# page body. Covers client-side rendered pages that fill <main> after load,
+# without stalling pages that have no such area (e.g. example.com) until the
+# page timeout.
+CONTENT_WAIT_GRACE_MS = 3000
+
+
+def build_content_wait_condition() -> str:
+    """Return the ``wait_for`` JS condition used for single-page crawls.
+
+    The condition becomes true as soon as any element matching
+    ``MAIN_SELECTORS`` contains more than ``MIN_CONTENT_CHARS`` characters of
+    text. If no such element appears, it becomes true once the document has
+    finished loading, ``CONTENT_WAIT_GRACE_MS`` have passed and the body has
+    any text. Crawl4AI polls the condition until it returns true or
+    ``page_timeout`` expires.
+    """
+    selector = json.dumps(", ".join(MAIN_SELECTORS))
+    return f"""js:() => {{
+        const areas = document.querySelectorAll({selector});
+        for (const area of areas) {{
+            if ((area.innerText || "").trim().length > {MIN_CONTENT_CHARS}) return true;
+        }}
+        if (document.readyState !== "complete" || !document.body) return false;
+        window.__searxncrawlWaitStart = window.__searxncrawlWaitStart || Date.now();
+        if (Date.now() - window.__searxncrawlWaitStart < {CONTENT_WAIT_GRACE_MS}) return false;
+        return document.body.innerText.trim().length > 0;
+    }}"""
+
+
+# Run configs that should reload each page once before capture (see
+# crawler.page_hooks). Tracked by identity so custom configs keep their
+# behaviour.
+_RELOAD_CONFIGS: "weakref.WeakSet[CrawlerRunConfig]" = weakref.WeakSet()
+
+
+def wants_page_reload(config: CrawlerRunConfig) -> bool:
+    """Return whether ``config`` came from :func:`build_markdown_run_config`
+    without a custom ``js_code`` override, i.e. should reload pages once."""
+    return config in _RELOAD_CONFIGS
+
 
 # Selectors for elements to exclude (navigation, footers, sidebars, cookie banners)
 EXCLUDED_SELECTORS: List[str] = [
@@ -142,6 +192,10 @@ def build_markdown_generator() -> DefaultMarkdownGenerator:
         threshold=0.45,
         threshold_type="dynamic",
         min_word_threshold=1,
+        # Keep code blocks whole: Prism/highlight.js/CodeMirror wrap punctuation
+        # like "<" in tiny <span>s that pruning would otherwise drop one by one.
+        preserve_tags=["pre", "code"],
+        preserve_classes=["cm-content"],
     )
     return DefaultMarkdownGenerator(
         content_filter=prune_filter,
@@ -152,6 +206,48 @@ def build_markdown_generator() -> DefaultMarkdownGenerator:
             "ignore_images": True,
         },
     )
+
+
+# crawl4ai's flatten_shadow_dom.js serializes text nodes without escaping them,
+# so text such as "<details>" in MDN prose or HTML code samples is re-parsed as
+# markup: closing tags vanish from code blocks and the broken tree defeats
+# target_elements, pulling navigation into the markdown. Escape the text.
+_UNESCAPED_TEXT = "if (node.nodeType === Node.TEXT_NODE) return node.textContent;"
+_ESCAPED_TEXT = (
+    "if (node.nodeType === Node.TEXT_NODE) return node.textContent"
+    ".replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');"
+)
+_load_js_script = _crawl4ai_strategy.load_js_script
+
+
+def _load_js_script_escaping_text(script_name: str) -> str:
+    script = _load_js_script(script_name)
+    if script_name != "flatten_shadow_dom":
+        return script
+    if _UNESCAPED_TEXT not in script:
+        LOGGER.warning(
+            "crawl4ai flatten_shadow_dom.js changed; text escaping patch not applied"
+        )
+    return script.replace(_UNESCAPED_TEXT, _ESCAPED_TEXT)
+
+
+_crawl4ai_strategy.load_js_script = _load_js_script_escaping_text
+
+
+def _shadow_dom_kwargs() -> dict:
+    """Read content that sites render into shadow roots (e.g. MDN code examples).
+
+    crawl4ai < 0.8.5 has no ``flatten_shadow_dom`` and rejects it with a
+    TypeError, which failed every crawl on stale installs; skip it there.
+    """
+    if "flatten_shadow_dom" in inspect.signature(CrawlerRunConfig).parameters:
+        return {"flatten_shadow_dom": True}
+    LOGGER.warning(
+        "crawl4ai %s lacks flatten_shadow_dom; shadow DOM content is skipped. "
+        "Upgrade to crawl4ai>=0.8.5.",
+        version("crawl4ai"),
+    )
+    return {}
 
 
 def build_markdown_run_config(
@@ -172,14 +268,16 @@ def build_markdown_run_config(
         markdown_generator=generator,
         cache_mode=CacheMode.BYPASS,
         scan_full_page=True,
-        js_code="""
-            window.location.reload();
-            setTimeout(() => window.scrollTo(0, document.body.scrollHeight), 500);
-        """,
-        wait_for="js:() => document.querySelector('main') && document.querySelector('main').innerText.trim().length > 50",
+        # The page reload that used to live here runs as a Playwright hook now
+        # (crawler.page_hooks), so it completes before wait_for and capture.
+        js_code="window.scrollTo(0, document.body.scrollHeight);",
+        wait_for=build_content_wait_condition(),
+        **_shadow_dom_kwargs(),
     )
     if overrides:
         _apply_overrides(config, overrides)
+    if not (overrides and overrides.js_code):
+        _RELOAD_CONFIGS.add(config)
     return config
 
 
